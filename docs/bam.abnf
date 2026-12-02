@@ -1,0 +1,148 @@
+; =============================================================================
+; BAM binary grammar  (SAMv1.tex section 4)
+;
+; Notation (ABNF-flavoured, for binary):
+;   name : type            a field; all multi-byte ints little-endian
+;   types                  u8 i8 u16 i16 u32 i32 f32, char[n], bytes[n]
+;   T[n]                   n repetitions of T
+;   { cond }               structural constraint; violation => SYNTAX
+;   @domain { cond }       single-value range check  => DOMAIN
+;   @lint                  legal but suspicious
+;   -> sam.abnf:rule       bytes must also match that SAM text production
+;
+; Two layers: BGZF framing (L0) produces a byte stream; BAM (L1) parses it.
+; Records may straddle BGZF blocks, so L1 never sees block boundaries
+; except to report positions as virtual offsets (coffset<<16 | uoffset).
+; =============================================================================
+
+
+; ---------------------------------------------------------------------------
+; L0: BGZF container  (section 4.1)
+; ---------------------------------------------------------------------------
+bgzf-file   = 1*bgzf-block
+              ; @lint last block is not eof-block (truncation indicator)
+
+bgzf-block  =
+    id1    : u8   { = 0x1f }
+    id2    : u8   { = 0x8b }
+    cm     : u8   { = 8 }
+    flg    : u8   { = 4 }                  ; FEXTRA only
+    mtime  : u32
+    xfl    : u8
+    os     : u8
+    xlen   : u16
+    extra  : subfield*   { sum of sizes = xlen;
+                           exactly one BC subfield }
+    cdata  : bytes[bsize - xlen - 19]
+    crc32  : u32
+    isize  : u32  { <= 65536 }
+    { raw-inflate(cdata) succeeds, yields exactly isize bytes,
+      CRC32 of those bytes = crc32 }
+
+subfield    =
+    si1  : u8
+    si2  : u8
+    slen : u16
+    data : bytes[slen]
+
+bc-subfield = subfield { si1 = 'B', si2 = 'C', slen = 2 }
+              ; data is  bsize : u16  = total block size - 1
+
+eof-block   = 1f 8b 08 04 00 00 00 00 00 ff 06 00 42 43 02 00
+              1b 00 03 00 00 00 00 00 00 00 00 00
+              ; @lint empty (isize 0) block that is not the final block
+
+
+; ---------------------------------------------------------------------------
+; L1: BAM stream  (section 4.2), over the concatenated inflated bytes
+; ---------------------------------------------------------------------------
+bam         = bam-header *record           ; records until end of stream
+              { stream ends exactly on a record boundary }
+
+bam-header  =
+    magic   : char[4]   { = "BAM\1" }
+    l_text  : u32
+    text    : char[l_text]
+              ; Trailing NULs are padding: strip, then the remainder
+              ; -> sam.abnf:header   (an embedded NUL before non-NUL
+              ; content is SYNTAX)
+    n_ref   : u32
+    refs    : ref-entry[n_ref]
+
+ref-entry   =
+    l_name  : u32       { >= 1 }
+    name    : char[l_name]
+              { name[l_name-1] = NUL; no other NUL }
+              ; name[0 .. l_name-2] -> sam.abnf:refname
+    l_ref   : u32       @domain { <= 2^31-1 }
+
+
+record      =
+    block_size  : u32   { >= 32 }
+    ; ---- exactly block_size bytes follow ----
+    refID       : i32   @domain { >= -1 }
+    pos         : i32   @domain { >= -1 }        ; SAM POS - 1
+    l_read_name : u8    { >= 1 }
+    mapq        : u8
+    bin         : u16
+    n_cigar_op  : u16
+    flag        : u16
+    l_seq       : u32
+    next_refID  : i32   @domain { >= -1 }
+    next_pos    : i32   @domain { >= -1 }        ; SAM PNEXT - 1
+    tlen        : i32   @domain { != -2^31 }     ; SAM range is symmetric
+    ; ---- 32 fixed bytes so far ----
+    { 32 + l_read_name + 4*n_cigar_op + ceil(l_seq/2) + l_seq <= block_size }
+    read_name   : char[l_read_name]
+                  { last byte NUL; no other NUL }
+                  ; read_name[0 .. l_read_name-2] -> sam.abnf:qname
+    cigar       : u32[n_cigar_op]
+                  @domain { (op & 0xF) <= 8 }    ; MIDNSHP=X
+                  @domain { (op >> 4) >= 1 }     ; @lint if 0, as SAM
+    seq         : u8[ceil(l_seq/2)]
+                  ; 4-bit codes "=ACMGRSVTWYHKDBN": all 16 values legal
+                  ; @lint odd l_seq with non-zero trailing nibble
+    qual        : u8[l_seq]
+                  @domain { all bytes = 0xFF  (absent)
+                            or every byte <= 93 }  ; 93 = '~' - 33
+    aux         : aux-field*
+                  { the last aux-field ends exactly at block_size }
+
+
+aux-field   =
+    tag     : char[2]   -> sam.abnf:tag
+    type    : char      { in "AcCsSiIfZHB" }
+    value   : one of
+        'A' : char      { 0x21..0x7E }
+        'c' : i8
+        'C' : u8
+        's' : i16
+        'S' : u16
+        'i' : i32
+        'I' : u32
+        'f' : f32       ; @lint NaN / Inf (not expressible in SAM float)
+        'Z' : char*  NUL   { terminator within the record;
+                             chars 0x20..0x7E }
+        'H' : char*  NUL   { terminator within the record;
+                             even count; chars in sam.abnf:UHEX }
+        'B' :
+            subtype : char  { in "cCsSiIf" }
+            count   : u32
+            values  : subtype[count]   { fits within the record }
+
+    ; Any of c C s S i I is an acceptable encoding of a SAM 'i' value.
+    ; L2 refinements from sam.abnf apply to the decoded value, e.g. a
+    ; BAM MD:Z must match sam.abnf:TAG-MD, NM must be an integer type.
+
+
+; =============================================================================
+; BAM-specific items deferred to the semantic layer
+; (in addition to every SAM semantic rule, applied to the decoded record)
+; =============================================================================
+;   refID / next_refID < n_ref
+;   bin = reg2bin(pos, end) where end comes from CIGAR (4680 when pos = -1)
+;   n_ref / ref-entry list agrees with @SQ lines in text (names, lengths, order)
+;   l_seq vs CIGAR query length; l_seq = 0 iff SAM SEQ '*'
+;   CG:B:I present  <=>  CIGAR is the placeholder  <l_seq>S<ref_len>N
+;   CG only needed when n_cigar_op would exceed 65535
+;   index files (.bai/.csi) agree with data: separate validator

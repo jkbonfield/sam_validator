@@ -1,0 +1,264 @@
+; =============================================================================
+; SAM v1 text format grammar
+;
+; Notation: ABNF (RFC 5234) plus RFC 7405 %s"..." for case-sensitive strings.
+; NB: a plain "..." literal in ABNF is CASE-INSENSITIVE, so every keyword
+; below that the spec treats as case-sensitive uses %s"..." or %x.. codes.
+;
+; Sources: SAMv1.tex section 1.3 (header), 1.4 (mandatory fields),
+;          1.5 (optional fields); SAMtags.tex for predefined tag values.
+;
+; ---------------------------------------------------------------------------
+; Error classes
+; ---------------------------------------------------------------------------
+; Everything in this file is decidable from ONE token (plus the line it sits
+; in), with no reference to other fields, the header, or other records.
+;
+;   L1  SYNTAX   line structure and per-column productions
+;   L2  SYNTAX   value grammar selected by a known key: header (type,tag)
+;                or predefined aux tag. Unknown keys fall back to L1.
+;   L3  DOMAIN   numeric range / length / enum of a single value,
+;                marked   ; @domain ...
+;                (a sub-class of syntax; kept separate so it can be
+;                reported distinctly)
+;   --  LINT     legal but suspicious, marked  ; @lint ...
+;
+; Anything relating two or more values is SEMANTIC and is deliberately absent.
+; See the "Deferred to semantic layer" block at the end of this file.
+;
+; Implementation note: the parser should tokenise on LF then TAB first, and
+; match each column independently, so one bad column does not mask others.
+; The only L1 failures that stop a line are: wrong column count (<11),
+; and bytes outside a column's character set.
+; =============================================================================
+
+
+; ---------------------------------------------------------------------------
+; File
+; ---------------------------------------------------------------------------
+sam-file        = header *alignment-line
+                  ; Header lines are always first: an '@' line after an
+                  ; alignment line is a SYNTAX error.  This is unambiguous
+                  ; with one byte of lookahead because qname-char excludes '@'.
+                  ; @lint final line without LF; CR before LF (CRLF files)
+
+header          = [ hd-line ] *other-hdr-line
+                  ; @HD, if present, must be the first line; a second @HD or
+                  ; a later @HD is therefore a SYNTAX error.
+
+
+; ---------------------------------------------------------------------------
+; Header lines  (spec: /^@(HD|SQ|RG|PG)(\t[A-Za-z][A-Za-z0-9]:[ -~]+)+$/
+;                   or /^@CO\t.*/)
+; ---------------------------------------------------------------------------
+hd-line         = %s"@HD" 1*( TAB hdr-field ) LF
+other-hdr-line  = sq-line / rg-line / pg-line / co-line / unknown-hdr-line
+sq-line         = %s"@SQ" 1*( TAB hdr-field ) LF
+rg-line         = %s"@RG" 1*( TAB hdr-field ) LF
+pg-line         = %s"@PG" 1*( TAB hdr-field ) LF
+co-line         = %s"@CO" TAB co-text LF
+unknown-hdr-line = "@" hdr-type 1*( TAB hdr-field ) LF
+                  ; hdr-type here is any 2UPPER other than HD SQ RG PG CO
+                  ; (prose exclusion; the lexer dispatches on the type).
+                  ; @lint unknown header record type
+
+hdr-type        = 2UPPER
+hdr-field       = tag ":" hdr-value
+hdr-value       = 1*( %x20-7E / %x80-FF )
+                  ; L1 is deliberately lenient about bytes >= 0x80 so that
+                  ; UTF-8 free-text values survive tokenisation; L2 below
+                  ; restricts every tag to ascii-text unless listed as utf8.
+co-text         = *( %x01-09 / %x0B-FF )
+                  ; spec: /.*/  (NUL excluded: unrepresentable in BAM l_text)
+
+
+; ---------------------------------------------------------------------------
+; Alignment lines (section 1.4)
+; ---------------------------------------------------------------------------
+alignment-line  = qname TAB flag TAB rname TAB pos TAB mapq TAB cigar TAB
+                  rnext TAB pnext TAB tlen TAB seq TAB qual
+                  *( TAB aux-field ) LF
+
+qname           = 1*qname-char          ; @domain length <= 254
+                                        ;   (spec: [!-?A-~]{1,254};
+                                        ;    254 = BAM u8 l_read_name - NUL)
+qname-char      = %x21-3F / %x41-7E     ; printable except '@'
+                  ; "*" is a legal qname meaning "unavailable"
+
+flag            = int                   ; @domain [0, 65535]
+rname           = "*" / refname
+pos             = int                   ; @domain [0, 2147483647]  (0 = unplaced)
+mapq            = int                   ; @domain [0, 255]
+cigar           = "*" / 1*cigar-elem
+cigar-elem      = 1*DIGIT cigar-op      ; @domain length [1, 268435455] (2^28-1)
+                                        ; @lint length 0
+cigar-op        = %s"M" / %s"I" / %s"D" / %s"N" / %s"S" / %s"H" / %s"P"
+                / "=" / %s"X"
+rnext           = "*" / "=" / refname
+pnext           = int                   ; @domain [0, 2147483647]
+tlen            = int                   ; @domain [-2147483647, 2147483647]
+seq             = "*" / 1*seq-char
+seq-char        = ALPHA / "=" / "."     ; @lint lowercase or '.' (not
+                                        ;   representable in BAM 4-bit seq)
+qual            = 1*%x21-7E             ; a lone "*" means absent
+                  ; NB ambiguity: with a 1-base SEQ, QUAL "*" cannot be
+                  ; distinguished from Phred 9.  Spec reads it as absent.
+
+int             = [ "+" / "-" ] 1*DIGIT ; @lint leading '+' or leading zeros
+                  ; Signs are admitted syntactically so that e.g. POS=-1 is
+                  ; reported as an out-of-range DOMAIN error, which is the
+                  ; more useful diagnostic.
+
+
+; ---------------------------------------------------------------------------
+; Reference names (section 1.2.1)
+; Printable ASCII except  \ , " ' ` ( ) [ ] { } < >  ; may not start * or =
+; spec: [0-9A-Za-z!#$%&+./:;?@^_|~-][0-9A-Za-z!#$%&*+./:;=?@^_|~-]*
+; ---------------------------------------------------------------------------
+refname         = refname-first *refname-char
+refname-first   = %x21 / %x23-26 / %x2B / %x2D-3B / %x3F-5A / %x5E-5F
+                / %x61-7A / %x7C / %x7E
+refname-char    = refname-first / "*" / "="
+
+
+; ---------------------------------------------------------------------------
+; Optional (aux) fields (section 1.5)
+; ---------------------------------------------------------------------------
+aux-field       = tag ":" aux-typed
+tag             = ALPHA ( ALPHA / DIGIT )
+                  ; Tags starting X, Y, Z or containing lowercase are
+                  ; reserved for local use: legal, no L2 refinement.
+
+aux-typed       = %s"A" ":" aux-A
+                / %s"i" ":" aux-i
+                / %s"f" ":" aux-f
+                / %s"Z" ":" aux-Z
+                / %s"H" ":" aux-H
+                / %s"B" ":" aux-B
+aux-A           = %x21-7E
+aux-i           = int                   ; @domain [-2147483648, 4294967295]
+aux-f           = float                 ; @lint value overflows float32
+aux-Z           = *%x20-7E
+aux-H           = *( UHEX UHEX )        ; uppercase hex only
+aux-B           = b-subtype *( "," float )
+                  ; Spec regex uses the float syntax for ALL subtypes, so
+                  ; "B:c,1.5" is syntactically valid and fails at DOMAIN:
+                  ; @domain integer subtypes need integral values in range:
+                  ;   c [-128,127]  C [0,255]  s [-32768,32767]
+                  ;   S [0,65535]   i [-2^31,2^31-1]  I [0,2^32-1]
+b-subtype       = %s"c" / %s"C" / %s"s" / %s"S" / %s"i" / %s"I" / %s"f"
+
+float           = [ "+" / "-" ] ( 1*DIGIT / *DIGIT "." 1*DIGIT )
+                  [ "e" [ "+" / "-" ] 1*DIGIT ]   ; "e" is case-insensitive
+                  ; Exactly the spec regex [-+]?[0-9]*\.?[0-9]+([eE][-+]?[0-9]+)?
+                  ; Rejects "1.", "inf", "nan" (strtod would accept them).
+
+
+; =============================================================================
+; L2: value grammars selected by key
+; =============================================================================
+
+; ---- Header (record-type, tag) -> production ----------------------------
+; Any (type,tag) not listed: ascii-text.  Unknown uppercase tags on known
+; record types: @lint.  Lowercase tags: reserved for users, no lint.
+
+ascii-text      = 1*%x20-7E
+utf8-text       = 1*( %x20-7E / UTF8-2 / UTF8-3 / UTF8-4 )
+                  ; Used for DS on @SQ/@RG/@PG.  The section 1.3 regex is
+                  ; ASCII-only; later revisions permit UTF-8 in some free-
+                  ; text fields.  Confirm the list for the target revision.
+
+HD-VN           = 1*DIGIT "." 1*DIGIT
+HD-SO           = %s"unknown" / %s"unsorted" / %s"queryname" / %s"coordinate"
+HD-GO           = %s"none" / %s"query" / %s"reference"
+HD-SS           = ( %s"coordinate" / %s"queryname" / %s"unsorted" )
+                  1*( ":" 1*( ALPHA / DIGIT / "_" / "-" ) )
+
+SQ-SN           = refname
+SQ-LN           = int                   ; @domain [1, 2147483647]
+SQ-AH           = "*" / refname [ ":" 1*DIGIT "-" 1*DIGIT ]
+                  ; AMBIGUOUS: refname may itself contain ':' and '-'.
+                  ; Resolve right-to-left (as region parsing does); whether
+                  ; the name exists is semantic.
+SQ-AN           = refname *( "," refname )
+SQ-M5           = 32HEXDIG              ; @lint uppercase hex digits
+SQ-TP           = %s"linear" / %s"circular"
+SQ-DS           = utf8-text
+
+RG-DT           = iso-date [ "T" iso-time ]
+RG-FO           = "*" / 1*( %s"A" / %s"C" / %s"M" / %s"G" / %s"R" / %s"S"
+                / %s"V" / %s"T" / %s"W" / %s"Y" / %s"H" / %s"K" / %s"D"
+                / %s"B" / %s"N" )
+RG-PI           = int                   ; @domain >= 0
+RG-PL           = %s"CAPILLARY" / %s"DNBSEQ" / %s"ELEMENT" / %s"HELICOS"
+                / %s"ILLUMINA" / %s"IONTORRENT" / %s"LS454" / %s"ONT"
+                / %s"PACBIO" / %s"SINGULAR" / %s"SOLID" / %s"ULTIMA"
+RG-DS           = utf8-text
+
+PG-DS           = utf8-text
+
+iso-date        = 4DIGIT "-" 2DIGIT "-" 2DIGIT     ; @domain month/day valid
+iso-time        = 2DIGIT ":" 2DIGIT [ ":" 2DIGIT [ "." 1*DIGIT ] ]
+                  [ %s"Z" / ( "+" / "-" ) 2DIGIT [ ":" ] 2DIGIT ]
+                  ; Extended-format subset of ISO 8601.  @lint basic format.
+
+
+; ---- Predefined aux tags (SAMtags.tex) ------------------------------------
+; Expected SAM type; a mismatch is an L2 SYNTAX error.
+; (Generate this table from SAMtags.tex rather than maintaining it by hand.)
+;   i : AM AS CM CP FI H0 H1 H2 HI IH MN MQ NH NM OP PQ SM TC UQ
+;   Z : BC BQ BZ CB CC CO CQ CR CS CT CY E2 FS LB MC MD MI MM OA OC OQ OX
+;       PG PT PU Q2 QT QX R2 RG RX SA U2
+;   A : TS
+;   B : CG (B:I)   FZ (B:S)   ML (B:C)
+
+TAG-MD          = 1*DIGIT *( ( UPPER / "^" 1*UPPER ) 1*DIGIT )
+TAG-MC          = cigar
+TAG-OC          = cigar
+TAG-TS          = "+" / "-"
+TAG-SA          = 1*( refname "," 1*DIGIT "," ( "+" / "-" ) "," cigar ","
+                  1*DIGIT "," 1*DIGIT ";" )
+                  ; rname,pos,strand,CIGAR,mapQ,NM;  -- unambiguous only
+                  ; because refname excludes ','.
+TAG-MM          = *( mm-base ( "+" / "-" ) mm-mods [ "." / "?" ]
+                  *( "," 1*DIGIT ) ";" )
+mm-base         = %s"A" / %s"C" / %s"G" / %s"T" / %s"U" / %s"N"
+mm-mods         = 1*LOWER / 1*DIGIT       ; single-letter codes or ChEBI id
+                  ; @domain ChEBI ids; @lint unknown modification letter
+
+
+; ---------------------------------------------------------------------------
+; Core rules
+; ---------------------------------------------------------------------------
+UPPER           = %x41-5A
+LOWER           = %x61-7A
+UHEX            = DIGIT / %x41-46
+UTF8-2          = %xC2-DF UTF8-tail
+UTF8-3          = %xE0 %xA0-BF UTF8-tail / %xE1-EC 2UTF8-tail
+                / %xED %x80-9F UTF8-tail / %xEE-EF 2UTF8-tail
+UTF8-4          = %xF0 %x90-BF 2UTF8-tail / %xF1-F3 3UTF8-tail
+                / %xF4 %x80-8F 2UTF8-tail
+UTF8-tail       = %x80-BF
+; ALPHA, DIGIT, HEXDIG, TAB, LF as RFC 5234 Appendix B.
+
+
+; =============================================================================
+; Deferred to semantic layer (NOT grammar; listed to fix the boundary)
+; =============================================================================
+; Header, within a line:
+;   required tags (SQ:SN+LN, RG:ID, PG:ID); duplicate tag in one line
+; Header, across lines:
+;   unique SN / RG-ID / PG-ID; AN names collide with SN; PP -> existing PG ID;
+;   PG chain acyclic; AH names an @SQ; SS prefix agrees with SO
+; Record vs header:
+;   RNAME/RNEXT in @SQ (when any @SQ present); POS (+ref span) <= LN;
+;   RG:Z / PG:Z resolve; HD:VN supports features used
+; Within a record:
+;   CIGAR query length == len(SEQ); H only at ends; S only at ends or next
+;   to H; QUAL length == SEQ length; FLAG bit implications (0x1 / 0x4 /
+;   0x8 / 0x100 / 0x800 ...); RNEXT "=" vs RNAME; unmapped placement rules;
+;   duplicate aux tags; MD/NM vs CIGAR+SEQ; ML length vs MM counts;
+;   MN vs len(SEQ); CG present with placeholder CIGAR
+; Across records:
+;   SO/GO/SS order honoured; mate fields agree (PNEXT, 0x20 vs mate 0x10,
+;   TLEN sign); one primary per segment; SA / MC agree with partner records
