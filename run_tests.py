@@ -269,10 +269,10 @@ CASES += [
     ("utrunc.bam", bgzf(good[:-7]), {"bam.truncated"}, False),
     ("magic.bam", bgzf(b"BAM\2" + good[4:]), {"bam.magic"}, False),
     ("text.nonhdr.bam", bgzf(bam_from_good(text=HDR + "oops\n")),
-     {"bam.text.not-header"}, False),
+     {"text.not-header"}, False),
     ("text.pad.bam", bgzf(bam_from_good(text=HDR + "\0\0\0\0")), set(), True),
     ("text.nul.bam", bgzf(bam_from_good(text=HDR[:20] + "\0" + HDR[20:])),
-     {"bam.text.nul"}, False),
+     {"text.nul"}, False),
     ("ref.lname.bam", bgzf(bam_header("", [(b"", 10)])), {"bam.ref.l_name"},
      False),
     ("ref.name.bam", bgzf(bam_header("", [("*x", 10)])), {"refname.first"},
@@ -308,13 +308,13 @@ bcase("rec.qual.range.bam", brec(raw_qual=b"\x01\x64\x01\x01"),
       {"bam.qual.range"})
 bcase("rec.seq.pad.bam", mutate_body(brec(seq="ACG", qual="!!!"), 4 + 32 + 2 + 4 + 1,
       b"\x2f"), {"bam.seq.pad"}, True)
-bcase("aux.z.unterm.bam", brec(aux=b"XZZabc"), {"bam.aux.unterminated"})
+bcase("aux.z.unterm.bam", brec(aux=b"XZZabc"), {"aux.bin.unterminated"})
 bcase("aux.b.over.bam", brec(aux=b"XBBc" + struct.pack("<I", 100) + b"\0"),
-      {"bam.aux.overrun"})
+      {"aux.bin.overrun"})
 bcase("aux.b.sub.bam", brec(aux=b"XBBq" + struct.pack("<I", 0)), {"aux.B"})
 bcase("aux.type.bam", brec(aux=b"XXq\0\0"), {"aux.type"})
-bcase("aux.trunc.bam", brec(aux=b"XA"), {"bam.aux.truncated"})
-bcase("aux.i.over.bam", brec(aux=b"XIi\0\0"), {"bam.aux.overrun"})
+bcase("aux.trunc.bam", brec(aux=b"XA"), {"aux.bin.truncated"})
+bcase("aux.i.over.bam", brec(aux=b"XIi\0\0"), {"aux.bin.overrun"})
 bcase("aux.nm.Z.bam", brec(aux=aZ("NM", "0")), {"aux.predef-type"})
 bcase("aux.nm.S.bam", brec(aux=aI("NM", 3, "S")), set(), True)
 bcase("aux.md.bam", brec(aux=aZ("MD", "4A")), {"aux.MD"})
@@ -355,12 +355,17 @@ LIMIT_CASES = [
     ("N.neg", b"", ["-N", "-1"], set(), set(), 2, None),
 ]
 
+sys.path.insert(0, HERE)
+import cramgen
+CASES += cramgen.CASES
+LIMIT_CASES += cramgen.LIMIT_CASES
+
 # --------------------------------------------------------------------------
 def run(binary, path, args=()):
     p = subprocess.run([binary, "-n", "1000", *args, path], capture_output=True)
     out = p.stdout.decode("utf-8", "replace")
-    codes = set(re.findall(r" (?:SYNTAX|DOMAIN|LINT) \[([^\]]+)\]", out))
-    errs = set(re.findall(r" (?:SYNTAX|DOMAIN) \[([^\]]+)\]", out))
+    codes = set(re.findall(r" (?:SYNTAX|DOMAIN|SEMANTIC|LINT) \[([^\]]+)\]", out))
+    errs = set(re.findall(r" (?:SYNTAX|DOMAIN|SEMANTIC) \[([^\]]+)\]", out))
     return p.returncode, codes, errs, out, p.stderr.decode("utf-8", "replace")
 
 def main():
@@ -415,11 +420,13 @@ def main():
 
     # ---- mutation fuzz under ASan/UBSan ----
     rnd = random.Random(1)
-    seeds = [("sam", GOOD_SAM.encode(), False), ("bam", good, True)]
+    seeds = [("sam", GOOD_SAM.encode(), False), ("bam", good, True),
+             ("cram", cramgen.GOOD, False),
+             ("cram", cramgen.FUZZ_RAW, False)]
     crashes = 0
     path = os.path.join(OUT, "fuzz.in")
     for i in range(fuzz_n):
-        kind, seed, compress = seeds[i % 2]
+        kind, seed, compress = seeds[i % len(seeds)]
         d = bytearray(seed)
         for _ in range(rnd.randint(1, 8)):
             op = rnd.random()
@@ -438,7 +445,10 @@ def main():
         with open(path, "wb") as f:
             f.write(data)
         p = subprocess.run([ASAN, "-q", path], capture_output=True)
-        if p.returncode not in (0, 1) or p.stderr:
+        unsupported = (p.returncode == 2 and
+                       b"is not supported" in p.stderr and
+                       b"Sanitizer" not in p.stderr)
+        if not unsupported and (p.returncode not in (0, 1) or p.stderr):
             crashes += 1
             keep = os.path.join(OUT, "crash-%d.%s" % (i, kind))
             os.replace(path, keep)

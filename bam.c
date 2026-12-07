@@ -17,23 +17,6 @@ static inline uint32_t le32(const uint8_t *p)
            (uint32_t)p[3] << 24;
 }
 
-/* Read n bytes into b (replacing its contents), growing the buffer only as
- * data arrives so that a corrupt length cannot force a huge allocation.
- * Returns bytes read, or (size_t)-1 on allocation failure. */
-static size_t read_n(sv_stream *s, sv_buf *b, uint64_t n)
-{
-    uint8_t chunk[65536];
-    b->l = 0;
-    while (b->l < n) {
-        uint64_t want = n - b->l;
-        size_t k = sv_read(s, chunk, want > sizeof(chunk) ? sizeof(chunk)
-                                                          : (size_t)want);
-        if (k == 0) break;
-        if (sv_buf_append(b, chunk, k) < 0) return (size_t)-1;
-    }
-    return b->l;
-}
-
 /* 1 = ok, 0 = clean EOF (nothing read), -1 = partial / fatal */
 static int read_u32(sv_stream *s, uint32_t *v)
 {
@@ -46,16 +29,20 @@ static int read_u32(sv_stream *s, uint32_t *v)
 /* ------------------------------------------------------------------------
  * Header text: trailing NULs are padding, the rest is sam.abnf:header
  * ---------------------------------------------------------------------- */
-static void bam_text(sv_ctx *c, const char *t, size_t n, uint64_t at)
+void sv_hdr_text(sv_ctx *c, const char *t, size_t n)
 {
     size_t end = n;
     while (end && t[end - 1] == 0) end--;
 
     const char *z = memchr(t, 0, end);
     if (z) {
-        c->loc.kind = SV_LOC_BAM_HDR;
-        c->loc.pos = at + (uint64_t)(z - t);
-        SYN("bam.text.nul", SV_NOOFF, "NUL byte inside header text");
+        uint64_t line = 1;
+        const char *ls = t;
+        for (const char *q = t; q < z; q++)
+            if (*q == '\n') { line++; ls = q + 1; }
+        c->loc.kind = SV_LOC_BAM_TEXT;
+        c->loc.line = line;
+        SYN("text.nul", (size_t)(z - ls), "NUL byte inside header text");
     }
 
     sv_hdr_state hs = { 0 };
@@ -75,7 +62,7 @@ static void bam_text(sv_ctx *c, const char *t, size_t n, uint64_t at)
         if (l == 0)
             SYN("line.empty", SV_NOOFF, "empty line in header text");
         else if (t[i] != '@')
-            SYN("bam.text.not-header", 0, "header text line does not "
+            SYN("text.not-header", 0, "header text line does not "
                 "start with '@'");
         else
             sv_hdr_line(c, &hs, t + i, l);
@@ -86,12 +73,12 @@ static void bam_text(sv_ctx *c, const char *t, size_t n, uint64_t at)
 /* ------------------------------------------------------------------------
  * Aux fields
  * ---------------------------------------------------------------------- */
-static void bam_aux(sv_ctx *c, const uint8_t *r, const uint8_t *p,
-                    const uint8_t *end, size_t B)
+void sv_bin_aux(sv_ctx *c, const uint8_t *r, const uint8_t *p,
+                const uint8_t *end, size_t B)
 {
 #define NEED(n) do {                                                        \
         if (avail < (size_t)(n)) {                                          \
-            SYN("bam.aux.overrun", off, "%.2s:%c value needs %zu bytes, "   \
+            SYN("aux.bin.overrun", off, "%.2s:%c value needs %zu bytes, "   \
                 "%zu left in record", tag, type, (size_t)(n), avail);       \
             return;                                                         \
         }                                                                   \
@@ -100,7 +87,7 @@ static void bam_aux(sv_ctx *c, const uint8_t *r, const uint8_t *p,
     while (p < end) {
         size_t off = B + (size_t)(p - r);
         if (end - p < 3) {
-            SYN("bam.aux.truncated", off, "%td trailing byte(s) cannot hold "
+            SYN("aux.bin.truncated", off, "%td trailing byte(s) cannot hold "
                 "a tag and type", end - p);
             return;
         }
@@ -146,7 +133,7 @@ static void bam_aux(sv_ctx *c, const uint8_t *r, const uint8_t *p,
         case 'Z': case 'H': {
             const uint8_t *z = memchr(v, 0, avail);
             if (!z) {
-                SYN("bam.aux.unterminated", off, "%.2s:%c: no NUL "
+                SYN("aux.bin.unterminated", off, "%.2s:%c: no NUL "
                     "terminator before end of record", tag, type);
                 return;
             }
@@ -183,7 +170,7 @@ static void bam_aux(sv_ctx *c, const uint8_t *r, const uint8_t *p,
                 return;
             }
             if ((uint64_t)cnt * sz > avail - 5) {
-                SYN("bam.aux.overrun", off, "%.2s:B:%c count %u needs "
+                SYN("aux.bin.overrun", off, "%.2s:B:%c count %u needs "
                     "%llu bytes, %zu left in record", tag, sub, cnt,
                     (unsigned long long)cnt * sz, avail - 5);
                 return;
@@ -288,7 +275,7 @@ static void bam_record(sv_ctx *c, const uint8_t *r, uint32_t bs)
     }
     p += l_seq;
 
-    bam_aux(c, r, p, r + bs, B);
+    sv_bin_aux(c, r, p, r + bs, B);
 }
 
 /* ------------------------------------------------------------------------
@@ -322,11 +309,10 @@ int sv_validate_bam(sv_ctx *c, sv_stream *s)
 
     c->loc.pos = sv_uoffset(s);
     if (read_u32(s, &l_text) != 1) TRUNC("l_text");
-    uint64_t text_at = sv_uoffset(s);
-    size_t got = read_n(s, &b, l_text);
+    size_t got = sv_read_n(s, &b, l_text);
     if (got == (size_t)-1) { ret = -1; goto done; }
     if (got < l_text) TRUNC("header text");
-    bam_text(c, b.s ? b.s : "", got, text_at);
+    sv_hdr_text(c, b.s ? b.s : "", got);
 
     c->loc.kind = SV_LOC_BAM_HDR;
     c->loc.pos = sv_uoffset(s);
@@ -339,7 +325,7 @@ int sv_validate_bam(sv_ctx *c, sv_stream *s)
         if (v == 0) {
             SYN("bam.ref.l_name", 0, "l_name is 0 (must include NUL)");
         }
-        got = read_n(s, &b, v);
+        got = sv_read_n(s, &b, v);
         if (got == (size_t)-1) { ret = -1; goto done; }
         if (got < v) TRUNC("reference name");
         if (v) {
@@ -369,7 +355,7 @@ int sv_validate_bam(sv_ctx *c, sv_stream *s)
             goto done;
         }
         c->nrecs++;
-        got = read_n(s, &b, v);
+        got = sv_read_n(s, &b, v);
         if (got == (size_t)-1) { ret = -1; goto done; }
         if (got < v) {
             if (!s->fatal)

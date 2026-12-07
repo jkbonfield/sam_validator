@@ -1,17 +1,23 @@
 # samval
 
-Strict grammar validator for SAM and BAM, implementing `grammar/sam.abnf`
-and `grammar/bam.grammar`. It does not perform semantic (cross-field,
-cross-record, header-vs-record) checks; those are the next layer.
+Strict validator for SAM, BAM and CRAM 3.0/3.1, implementing
+`grammar/sam.abnf`, `grammar/bam.grammar` and `grammar/cram.grammar`.
+SAM/BAM checks are grammar-level only. For CRAM, the container, block,
+header, compression-header and slice-header structure is validated, and
+CRAM records are decoded from the core and external blocks and checked
+(part 4 of the grammar), along with the cross-structure (SEMANTIC) rules.
+Records are not reconstructed against a reference.
 
-    make            # needs zlib
+    make            # needs zlib; also bzip2 and liblzma unless
+                    # HAVE_BZIP2=0 / HAVE_LZMA=0
     make check      # test cases + mutation fuzz under ASan/UBSan
     ./samval [-W] [-q] [-s] [-m N] [-n N] [-N N] FILE...
     ./samval -q -N 1M *.bam      # first million records of each file
 
-Input may be SAM, BGZF-compressed SAM, or BAM; the format is detected from
-content. CRAM is not supported. Exit status: 0 valid, 1 SYNTAX/DOMAIN errors,
-2 usage or I/O error. LINT never affects the exit status.
+Input may be SAM, BGZF-compressed SAM, BAM or CRAM; the format is detected
+from content. CRAM 1.x, 2.x and 4.x are reported as unsupported. Exit status:
+0 valid, 1 SYNTAX/DOMAIN/SEMANTIC errors, 2 usage, I/O or unsupported
+version. LINT never affects the exit status.
 
 `-N` stops after that many alignment records per file. The header is always
 checked in full. If records remain beyond the limit, end-of-file checks
@@ -27,9 +33,28 @@ Each diagnostic has a class and a stable code:
     file:ref[I]+OFF: ...         BAM reference list
     file:bgzf@COFF: ...          BGZF block at compressed offset
 
+    file:container N @OFF block B+OFF: ...        CRAM block header
+    file:container N @OFF block B data+OFF: ...   CRAM decoded block data
+
 SYNTAX = fails an L1 or L2 production; DOMAIN = parses but a single value
-is out of range; LINT = legal but suspicious. BAM byte offsets are from
-the start of the record's block_size field.
+is out of range; SEMANTIC = two or more values disagree; LINT = legal but
+suspicious. BAM byte offsets are from the start of the record's block_size
+field. CRAM containers are numbered from 0 (the header container) and @OFF
+is the container's file offset.
+
+    file:container N @OFF record R: ...           CRAM record (R from the
+                                                  record counter, 0-based)
+
+For CRAM, blocks using rANS4x8, rANS4x16, arith, fqzcomp or tok3 (and bzip2
+or xz if built without them) have their CRC checked but are not
+decompressed, and a slice whose records need such a block is not decoded.
+The summary counts both:
+
+    x.cram: OK: 0 syntax, 0 domain, 0 semantic, 0 lint; 15 records
+      blocks not decompressed: rans4x8=1 rans4x16=1 fqzcomp=1 tok3=1
+      slices: 4 decoded, 1 not decodable here, 0 aborted on error
+
+`-N` stops at container granularity.
 
 ## Layout
 
@@ -39,11 +64,13 @@ the start of the record's block_size field.
 | sam_tokens.c   | SAM L1 columns, L2 header/aux value grammars, DOMAIN    |
 | sam.c          | SAM file: line handling, header-before-body ordering    |
 | bam.c          | BAM header, reference list, records, typed aux          |
+| cram.c         | CRAM containers, blocks, codecs, headers, slices        |
 | diag.c         | reporting, per-code caps, summary                       |
 
 BAM string-valued items (read names, reference names, header text, Z/H/A
 values) are passed through the same SAM token checkers, so the two formats
 cannot drift apart.
 
+`tests/cramgen.py` is a minimal CRAM structure writer used by the tests.
 `tests/fuzz_samval.c` is a libFuzzer entry point; build with
 `-DSTANDALONE` to replay files with any compiler.

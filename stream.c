@@ -280,3 +280,19 @@ int sv_getline(sv_stream *s, sv_buf *b, int *had_lf)
         }
     }
 }
+
+/* A corrupt length field cannot force a huge allocation: the buffer grows
+ * only as data arrives. */
+size_t sv_read_n(sv_stream *s, sv_buf *b, uint64_t n)
+{
+    uint8_t chunk[65536];
+    b->l = 0;
+    while (b->l < n) {
+        uint64_t want = n - b->l;
+        size_t k = sv_read(s, chunk, want > sizeof(chunk) ? sizeof(chunk)
+                                                          : (size_t)want);
+        if (k == 0) break;
+        if (sv_buf_append(b, chunk, k) < 0) return (size_t)-1;
+    }
+    return b->l;
+}

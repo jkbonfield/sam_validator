@@ -10,8 +10,9 @@ static void usage(FILE *fp)
     fprintf(fp,
 "Usage: samval [options] FILE...   ('-' for stdin)\n"
 "\n"
-"Strict grammar validation of SAM and BAM against grammar/sam.abnf and\n"
-"grammar/bam.grammar.  Semantic (cross-field) checks are not performed.\n"
+"Strict grammar validation against grammar/sam.abnf, grammar/bam.grammar\n"
+"and grammar/cram.grammar.  SEMANTIC checks so far cover CRAM structure\n"
+"and records only.\n"
 "\n"
 "  -W      do not print LINT messages (still counted)\n"
 "  -q      print only the per-file summary\n"
@@ -24,7 +25,10 @@ static void usage(FILE *fp)
 "\n"
 "INT values accept k, M, G suffixes (powers of 1000), e.g. -N 1M.\n"
 "\n"
-"Exit status: 0 all files valid, 1 SYNTAX or DOMAIN errors found,\n"
+"Input may be SAM, BGZF-compressed SAM, BAM, or CRAM 3.0/3.1.  CRAM slices\n"
+"needing rANS, arith, fqzcomp or tok3 blocks are not record-decoded.\n"
+"\n"
+"Exit status: 0 all files valid, 1 SYNTAX, DOMAIN or SEMANTIC errors,\n"
 "             2 usage or I/O error.\n");
 }
 
@@ -68,9 +72,14 @@ static int validate_file(sv_ctx *c, const char *fn)
 
     int ret = 0, r;
     if (!s->bgzf && s->npeek == 4 && !memcmp(s->peek, "CRAM", 4)) {
-        fprintf(stderr, "samval: %s: CRAM is not supported\n", fn);
-        ret = 2;
-        goto out;
+        r = sv_validate_cram(c, s);
+        if (r == -2) {
+            fprintf(stderr, "samval: %s: CRAM major version %d is not "
+                    "supported (3.0 and 3.1 only)\n", fn, c->cram_major);
+            ret = 2;
+            goto out;
+        }
+        goto report;
     }
 
     int is_bam;
@@ -93,7 +102,8 @@ report:
         ret = 2;
     }
     (void)r;    /* a fatal container error is already a SYNTAX diagnostic */
-    if (!ret && (c->count[SV_SYNTAX] || c->count[SV_DOMAIN]))
+    if (!ret && (c->count[SV_SYNTAX] || c->count[SV_DOMAIN] ||
+                 c->count[SV_SEMANTIC]))
         ret = 1;
 
 out:

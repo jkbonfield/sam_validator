@@ -1,7 +1,8 @@
 /*
  * libFuzzer harness:
  *   clang -g -O1 -fsanitize=fuzzer,address,undefined -I. \
- *       tests/fuzz_samval.c diag.c stream.c sam_tokens.c sam.c bam.c -lz -lm
+ *       tests/fuzz_samval.c diag.c stream.c sam_tokens.c sam.c bam.c \
+ *       cram.c -lz -lm   (add -DHAVE_BZIP2 -lbz2 -DHAVE_LZMA -llzma as wanted)
  * Build with -DSTANDALONE (any compiler) to replay files without libFuzzer.
  */
 #include <stdio.h>
@@ -22,7 +23,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     c.max_msgs = c.max_per_code = 0;
     sv_ctx_init(&c, "fuzz");
     if (sv_stream_open(&s, fp, &c) == 0) {
-        int bam;
+        int bam, cram = !s.bgzf && s.npeek == 4 && !memcmp(s.peek, "CRAM", 4);
+        if (cram) {
+            sv_validate_cram(&c, &s);
+            goto out;
+        }
         if (s.bgzf)
             bam = sv_fill(&s) > 0 && s.len >= 3 && !memcmp(s.buf, "BAM", 3);
         else
@@ -30,6 +35,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         if (!s.fatal)
             bam ? sv_validate_bam(&c, &s) : sv_validate_sam(&c, &s);
     }
+out:
     sv_stream_close(&s);
     fclose(fp);
     return 0;
