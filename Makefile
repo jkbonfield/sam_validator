@@ -7,7 +7,7 @@ LDLIBS  = -lz -lm
 HAVE_BZIP2 ?= 1
 HAVE_LZMA  ?= 1
 ifeq ($(HAVE_BZIP2),1)
-CPPFLAGS += -DHAVE_BZIP2
+CPPFLAGS += -DHAVE_BZIP2 -DHAVE_LIBBZ2
 LDLIBS   += -lbz2
 endif
 ifeq ($(HAVE_LZMA),1)
@@ -49,7 +49,7 @@ $(OBJS): sv.h
 cram.o: $(if $(HTSCODECS_OBJS),$(HTSCODECS_VERSION_H))
 
 $(HTSCODECS_OBJS): %.o: %.c config.h $(HTSCODECS_VERSION_H)
-	$(CC) $(HTSCODECS_CFLAGS) -I. -c -o $@ $<
+	$(CC) $(HTSCODECS_CFLAGS) -I. $(CPPFLAGS) -c -o $@ $<
 
 # htscodecs.c includes a generated version.h (as in htslib's build)
 $(HTSCODECS_VERSION_H):
@@ -64,7 +64,7 @@ samval-asan: $(OBJS:.o=.c) sv.h $(HTSCODECS_ASAN_OBJS)
 	    $(LDFLAGS) -o $@ $(OBJS:.o=.c) $(HTSCODECS_ASAN_OBJS) $(LDLIBS)
 
 $(HTSCODECS_ASAN_OBJS): %.asan.o: %.c config.h $(HTSCODECS_VERSION_H)
-	$(CC) $(SAN_FLAGS) -I. -c -o $@ $<
+	$(CC) $(SAN_FLAGS) -I.  $(CPPFLAGS) -c -o $@ $<
 
 # Replay files through the libFuzzer entry point without libFuzzer
 fuzz-replay: tests/fuzz_samval.c $(OBJS:.o=.c) sv.h $(HTSCODECS_ASAN_OBJS)
