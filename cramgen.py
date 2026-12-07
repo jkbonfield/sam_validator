@@ -484,7 +484,9 @@ CASES = [
     ("overlong.cram", one(raw_nrec=b"\x80" + bytes([len(RECS)]),
      c_raw_n_records=b"\x80" + bytes([len(RECS)])), {"itf8.overlong"}, True),
     ("clen.cram", one(c_pad=b"\0\0"), {"cram.container.padding"}, False),
-    ("nblocks.cram", one(c_nblocks=40), {"cram.container.blocks"}, False),
+    ("nblocks.cram", one(c_nblocks=40), {"cram.container.nblocks"}, False),
+    ("cgarbage.cram", one(c_pad=b"\0\1\2"), {"cram.container.blocks"},
+     False),
     ("hdrpad.cram", cram(hdr=header_container(SAMHDR, pad=b"\0\0x")),
      {"cram.hdr.padding"}, True),
     ("hdrpad0.cram", cram(hdr=header_container(SAMHDR, pad=b"\0" * 50)),
@@ -742,9 +744,18 @@ CASES += [
 CASES = [(n, d if d.startswith(b"CRAM") else cram(containers=[d]), e, v)
          for n, d, e, v in CASES]
 
+# A block count covering only the slice's own blocks (as seen in one
+# htsjdk-written file) must give one diagnostic, not a cascade.
+_s = encode_slice(RECS)
+CNB = one(c_nblocks=len(_s["blocks"]))
+
 RECS3 = RECS[:3]
 three = lambda n: one(ctr=n, recs=RECS3)
 LIMIT_CASES = [
+    ("cnblocks-slice.cram", cram(containers=[CNB]), [],
+     {"cram.container.nblocks"},
+     {"cram.slice.blocks", "cram.slice.ids", "cram.container.padding",
+      "cram.container.blocks"}, 1, "slices: 1 decoded"),
     ("N.cram.stop", cram(containers=[three(0), three(3)], eof=False),
      ["-N", "3"], set(), {"cram.no-eof"}, 0,
      "3 records (stopped at -N limit)"),

@@ -59,12 +59,17 @@ container-header =
     bases          : ltf8   @domain { >= 0 }
     n_blocks       : itf8   @domain { >= 0 }
     landmarks      : array<itf8>
-                     @domain { count <= n_blocks }   ; bounds the parse
+                     @domain { count <= length / 9 + 1 }  ; bounds the parse
     crc32          : u32    { = CRC32 of all preceding header bytes }
-blocks     = block[n_blocks] padding
-             { sum of block sizes + |padding| = length }
-             ; padding is permitted only in the header container
-             ; @lint padding bytes not NUL
+blocks     = header container: block[n_blocks] padding
+                 { sum of block sizes + |padding| = length }
+                 ; @lint padding bytes not NUL
+           / data container:   1*block
+                 { blocks fill exactly length bytes }  ; no padding
+                 @semantic { number of blocks = n_blocks }
+             ; Data container blocks are read up to the length rather than
+             ; by n_blocks: blocks are self-delimiting, and a wrong n_blocks
+             ; would otherwise cascade into misleading slice errors.
 
 block      =
     method       : u8    @domain { 0..8 }

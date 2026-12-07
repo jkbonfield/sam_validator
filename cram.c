@@ -1995,10 +1995,12 @@ static int read_chead(sv_ctx *c, sv_stream *s, sv_buf *h, chead_t *ch)
     if (n < 4 || sv_buf_append(h, b4, 4) < 0) goto trunc;
     for (int i = 0; i < 8; i++)
         if (!st_var(s, h, i == 4 || i == 5, &v[i])) goto trunc;
-    if (v[6] < 0 || v[7] < 0 || v[7] > v[6]) {
-        DOM("cram.landmarks", SV_NOOFF, "landmark count %lld with %lld "
-            "blocks; cannot parse container", (long long)v[7],
-            (long long)v[6]);
+    /* Each landmark names a block start, and a block is >= 9 bytes */
+    int32_t clen = (int32_t)le32((const uint8_t *)h->s);
+    if (v[7] < 0 || (clen >= 0 && v[7] > clen / 9 + 1)) {
+        DOM("cram.landmarks", SV_NOOFF, "landmark count %lld cannot fit in "
+            "a container of %d bytes; cannot parse container",
+            (long long)v[7], clen);
         return -1;
     }
     for (int64_t i = 0; i < v[7]; i++) {
@@ -2384,44 +2386,77 @@ int sv_validate_cram(sv_ctx *c, sv_stream *s)
             goto done;
         }
 
-        /* L0: blocks */
+        /* L0: blocks.  Data container blocks are self-delimiting and must
+         * fill the container exactly, so they are read up to its length
+         * and the header's block count is then checked against them.  The
+         * header container is read by count, since padding may follow its
+         * blocks. */
         cur_t k = { bp, bp + body.l, bp, 0 };
         int32_t nb = ch.n_blocks;
-        if (nb < 0 || (size_t)nb > body.l / 9 + 1) {
+        if (cno == 0 && (nb < 0 || (size_t)nb > body.l / 9 + 1)) {
             DOM("cram.container.nblocks", SV_NOOFF, "%d blocks cannot fit in "
                 "%zu bytes", nb, body.l);
             free(ch.land);
             goto done;
         }
-        if (nb > nblk_alloc) {
-            cblock *t = realloc(blk, (size_t)nb * sizeof(*t));
-            if (!t) { free(ch.land); ret = -1; goto done; }
-            blk = t;
-            nblk_alloc = nb;
-        }
-        int parsed = 0;
-        for (; parsed < nb; parsed++) {
+        int parsed = 0, failed = 0;
+        for (;;) {
+            if (cno == 0 ? parsed == nb : k.p == k.end)
+                break;
+            if (cno > 0) {
+                size_t z = 0, left = LEFT(&k);
+                while (z < left && !k.p[z]) z++;
+                if (z == left) {
+                    c->loc.blk = -1;
+                    SYN("cram.container.padding", SV_NOOFF, "%zu NUL bytes "
+                        "after the last block of a data container", left);
+                    break;
+                }
+            }
+            if (parsed == nblk_alloc) {
+                int na = nblk_alloc ? nblk_alloc * 2 : 64;
+                cblock *t = realloc(blk, (size_t)na * sizeof(*t));
+                if (!t) { free(ch.land); ret = -1; goto done; }
+                blk = t;
+                nblk_alloc = na;
+            }
             c->loc.blk = parsed;
+            size_t boff = OFF(&k);
             if (!parse_block(c, &k, &blk[parsed], minor)) {
                 free(blk[parsed].buf.s);
+                c->loc.blk = -1;
+                if (cno == 0)
+                    SYN("cram.container.blocks", SV_NOOFF, "only %d of %d "
+                        "blocks could be parsed", parsed, nb);
+                else
+                    SYN("cram.container.blocks", SV_NOOFF, "%zu bytes at "
+                        "container offset %zu do not form a block; %d "
+                        "blocks parsed", body.l - boff, boff, parsed);
+                failed = 1;
                 break;
             }
+            parsed++;
         }
         c->loc.blk = -1;
         size_t used = (size_t)(k.p - bp);
-        if (parsed < nb)
-            SYN("cram.container.blocks", SV_NOOFF, "only %d of %d blocks "
-                "could be parsed", parsed, nb);
-        else if (cno > 0 && used != body.l)
-            SYN("cram.container.padding", SV_NOOFF, "%zu bytes in data "
-                "container after its %d blocks", body.l - used, nb);
+        if (cno > 0 && !failed && parsed != nb) {
+            int nc = 0, ns = 0;
+            for (int i = 0; i < parsed; i++) {
+                nc += blk[i].ctype == 1;
+                ns += blk[i].ctype == 2;
+            }
+            SEM("cram.container.nblocks", SV_NOOFF, "container header says "
+                "%d blocks; it holds %d (%d compression header, %d slice "
+                "header%s, %d slice data blocks)", nb, parsed, nc, ns,
+                ns == 1 ? "" : "s", parsed - nc - ns);
+        }
 
         /* L2 */
-        if (parsed == nb) {
+        if (!failed) {
             if (cno == 0)
-                header_container(c, blk, nb, &ch, used, body.l, bp, &hi);
+                header_container(c, blk, parsed, &ch, used, body.l, bp, &hi);
             else
-                data_container(c, blk, nb, &ch, expect_counter, &hi);
+                data_container(c, blk, parsed, &ch, expect_counter, &hi);
         }
         if (cno > 0) {
             int64_t n = ch.n_records > 0 ? ch.n_records : 0;
@@ -2431,7 +2466,7 @@ int sv_validate_cram(sv_ctx *c, sv_stream *s)
         for (int i = 0; i < parsed; i++)
             free(blk[i].buf.s);
         free(ch.land);
-        if (parsed < nb)
+        if (failed)
             goto done;          /* resynchronising inside blocks is unsafe */
     }
 
