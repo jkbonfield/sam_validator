@@ -165,5 +165,6 @@ void sv_aux_predef(sv_ctx *c, const char *tag, char type, char sub,
 int sv_validate_sam(sv_ctx *c, sv_stream *s);
 int sv_validate_bam(sv_ctx *c, sv_stream *s);
 int sv_validate_cram(sv_ctx *c, sv_stream *s);  /* -2: unsupported version */
+const char *sv_cram_codecs(void);   /* CRAM block codecs compiled in */
 
 #endif

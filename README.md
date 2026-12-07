@@ -8,6 +8,7 @@ CRAM records are decoded from the core and external blocks and checked
 (part 4 of the grammar), along with the cross-structure (SEMANTIC) rules.
 Records are not reconstructed against a reference.
 
+    git submodule update --init    # htscodecs, for the CRAM 3.x codecs
     make            # needs zlib; also bzip2 and liblzma unless
                     # HAVE_BZIP2=0 / HAVE_LZMA=0
     make check      # test cases + mutation fuzz under ASan/UBSan
@@ -45,8 +46,16 @@ is the container's file offset.
     file:container N @OFF record R: ...           CRAM record (R from the
                                                   record counter, 0-based)
 
-For CRAM, blocks using rANS4x8, rANS4x16, arith, fqzcomp or tok3 (and bzip2
-or xz if built without them) have their CRC checked but are not
+The CRAM codecs rANS4x8, rANS4x16, arith, fqzcomp and tok3 come from
+htscodecs, used automatically when its sources are in `./htscodecs`
+(a git submodule; `HTSCODECS_DIR=path` to use another checkout,
+`HAVE_HTSCODECS=0` to build without). Its sources are compiled directly,
+as htslib does, with the root `config.h`, which leaves htscodecs' SIMD
+paths off; the build writes `htscodecs/htscodecs/version.h`. `samval -h`
+lists the codecs compiled in. htscodecs reports only success or failure,
+so a bad stream is one diagnostic with no position inside the block.
+
+Blocks whose codec is not compiled in have their CRC checked but are not
 decompressed, and a slice whose records need such a block is not decoded.
 The summary counts both:
 

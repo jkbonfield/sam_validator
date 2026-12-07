@@ -26,10 +26,12 @@ static void usage(FILE *fp)
 "INT values accept k, M, G suffixes (powers of 1000), e.g. -N 1M.\n"
 "\n"
 "Input may be SAM, BGZF-compressed SAM, BAM, or CRAM 3.0/3.1.  CRAM slices\n"
-"needing rANS, arith, fqzcomp or tok3 blocks are not record-decoded.\n"
+"needing a block codec not listed below are not record-decoded.\n"
+"\n"
+"CRAM block codecs: %s\n"
 "\n"
 "Exit status: 0 all files valid, 1 SYNTAX, DOMAIN or SEMANTIC errors,\n"
-"             2 usage or I/O error.\n");
+"             2 usage or I/O error.\n", sv_cram_codecs());
 }
 
 /* Non-negative integer with optional k/M/G (x1000) suffix. */

@@ -2,8 +2,10 @@
  * libFuzzer harness:
  *   clang -g -O1 -fsanitize=fuzzer,address,undefined -I. \
  *       tests/fuzz_samval.c diag.c stream.c sam_tokens.c sam.c bam.c \
- *       cram.c -lz -lm   (add -DHAVE_BZIP2 -lbz2 -DHAVE_LZMA -llzma as wanted)
- * Build with -DSTANDALONE (any compiler) to replay files without libFuzzer.
+ *       cram.c -lz -lm   (add -DHAVE_BZIP2 -lbz2 -DHAVE_LZMA -llzma, and
+ *       -DHAVE_HTSCODECS -Ihtscodecs plus the htscodecs objects, as wanted)
+ * "make fuzz-replay" builds it with -DSTANDALONE (any compiler) to replay
+ * files without libFuzzer.
  */
 #include <stdio.h>
 #include <stdlib.h>

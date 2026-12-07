@@ -356,6 +356,12 @@ LIMIT_CASES = [
 ]
 
 sys.path.insert(0, HERE)
+# CRAM cases depend on whether samval decodes the htscodecs methods
+try:
+    _h = subprocess.run([BIN, "-h"], capture_output=True).stdout
+    os.environ["SAMVAL_HTSCODECS"] = "1" if b"rans4x16" in _h else "0"
+except OSError:
+    pass
 import cramgen
 CASES += cramgen.CASES
 LIMIT_CASES += cramgen.LIMIT_CASES
